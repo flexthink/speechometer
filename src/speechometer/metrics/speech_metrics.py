@@ -20,7 +20,7 @@ from os import PathLike
 import re
 import string
 from pathlib import Path
-from typing import TextIO, Any
+from typing import Any, Mapping, Sequence, TextIO
 
 import numpy as np
 import torch
@@ -52,6 +52,11 @@ librosa = LazyModule("librosa", "librosa", None)
 onnxruntime = LazyModule("onnxruntime", "onnxruntime", None)
 pesq = LazyModule("pesq", "torchmetrics.functional.audio.pesq", None)
 stoi = LazyModule("stoi", "torchmetrics.functional.audio.stoi", None)
+fastabx = LazyModule("fastabx", "fastabx", None)
+h5py = LazyModule("h5py", "h5py", None)
+matplotlib = LazyModule("matplotlib", "matplotlib", None)
+plt = LazyModule("plt", "matplotlib.pyplot", None)
+polars = LazyModule("polars", "polars", None)
 
 RE_PUNCTUATION = re.compile(
     "|".join(re.escape(char) for char in string.punctuation)
@@ -192,9 +197,7 @@ class SpeechMetricStats(MetricStats, ABC):
             A dictionary of computed statistics
         """
         if not self.summary:
-            self.summary = descriptive_statistics(
-                self.scores
-            )
+            self.summary = descriptive_statistics(self.scores)
         return self.summary
 
     def write_stats(self, filestream: TextIO):
@@ -212,15 +215,10 @@ class SpeechMetricStats(MetricStats, ABC):
 class SingleMetricStats(SpeechMetricStats):
     def __init__(self):
         self.clear()
-        self.report_key = type(self).__name__.replace(
-            "Stats", ""
-        ).lower()
+        self.report_key = type(self).__name__.replace("Stats", "").lower()
 
     def append_scores(
-        self,
-        ids: list,
-        scores: torch.Tensor | list,
-        key: str = "score"
+        self, ids: list, scores: torch.Tensor | list, key: str = "score"
     ) -> None:
         """Adds scores from a metrc
 
@@ -236,10 +234,7 @@ class SingleMetricStats(SpeechMetricStats):
             used as a dictionary key
         """
         if torch.is_tensor(scores):
-            scores = [
-                {key: score}
-                for score in scores.cpu().tolist()
-            ]
+            scores = [{key: score} for score in scores.cpu().tolist()]
         self.scores.extend(scores)
         self.ids.extend(ids)
 
@@ -276,15 +271,558 @@ class SingleMetricStats(SpeechMetricStats):
             self.write_report(report_file)
 
 
+class ABXMetricStats(SpeechMetricStats):
+    """Corpus-level phoneme ABX discriminability statistics.
+
+    Frame-level representations and their phoneme alignments are accumulated
+    with :meth:`append`.  The ABX task is evaluated when :meth:`summarize` is
+    called, so A, B, and X tokens can come from different batches.
+
+    Each alignment is a sequence of mappings.  A mapping must contain
+    ``phoneme`` (or ``phone``), ``start``, and ``end``.  ``start`` and ``end``
+    are zero-based frame offsets into the corresponding representation, with
+    ``end`` exclusive.  Optional ``speaker``, ``prev-phone``,
+    ``next-phone``, and any other label fields are passed to fastabx.  Missing
+    context labels are inferred from neighbouring aligned phonemes.
+
+    Arguments
+    ---------
+    on : str
+        fastabx ON condition. By default the phoneme label is used.
+    by : Sequence[str] | None
+        fastabx BY conditions. Defaults to phonetic context and speaker.
+    across : Sequence[str] | None
+        fastabx ACROSS conditions.
+    distance : str
+        fastabx distance name.
+    max_size_group, max_x_across : int | None
+        Optional fastabx subsampling limits.
+    seed : int
+        Random seed used by the fastabx subsampler.
+    weighted : bool
+        Use size-weighted aggregation when no ``levels`` are given.
+    levels : Sequence[tuple[str, ...] | str] | None
+        Explicit fastabx collapse levels. Takes precedence over ``weighted``.
+    """
+
+    def __init__(
+        self,
+        on: str = "#phone",
+        by: Sequence[str] | None = ("prev-phone", "next-phone", "speaker"),
+        across: Sequence[str] | None = None,
+        distance: str = "angular",
+        max_size_group: int | None = 10,
+        max_x_across: int | None = None,
+        seed: int = 0,
+        weighted: bool = True,
+        levels: Sequence[tuple[str, ...] | str] | None = None,
+    ):
+        self.on = on
+        self.by = list(by) if by is not None else None
+        self.across = list(across) if across is not None else None
+        self.distance = distance
+        self.max_size_group = max_size_group
+        self.max_x_across = max_x_across
+        self.seed = seed
+        self.weighted = weighted
+        self.levels = levels
+        self.clear()
+
+    def clear(self):
+        """Discard all accumulated representations and alignments."""
+        self.ids = []
+        self._features = []
+        self._labels = []
+        self.summary = {}
+
+    def append(
+        self,
+        ids: list,
+        features: torch.Tensor,
+        length: torch.Tensor | None,
+        phoneme_alignments: Sequence[Sequence[Mapping[str, Any]]],
+    ) -> None:
+        """Accumulate representations and their phoneme alignments.
+
+        ``features`` must have shape ``(batch, frames, dimensions)``.  When
+        padded, ``length`` contains SpeechBrain-style relative frame lengths.
+        """
+        if features.ndim != 3:
+            raise ValueError(
+                "features must have shape (batch, frames, dimensions)"
+            )
+        if len(ids) != len(features) or len(ids) != len(phoneme_alignments):
+            raise ValueError(
+                "ids, features, and phoneme_alignments must have one item "
+                "per batch element"
+            )
+        if length is not None and len(length) != len(features):
+            raise ValueError("length must contain one item per batch element")
+
+        utterances = (
+            undo_padding(features, length)
+            if length is not None
+            else list(features)
+        )
+        for uttid, representation, alignment in zip(
+            ids, utterances, phoneme_alignments
+        ):
+            self._append_alignment(uttid, representation, alignment)
+        self.summary = {}
+
+    def _append_alignment(
+        self,
+        uttid: str,
+        representation: torch.Tensor,
+        alignment: Sequence[Mapping[str, Any]],
+    ) -> None:
+        for position, item in enumerate(alignment):
+            if not isinstance(item, Mapping):
+                raise TypeError("each phoneme alignment must be a mapping")
+            phone = item.get("phoneme", item.get("phone"))
+            if phone is None:
+                raise ValueError(
+                    "each phoneme alignment needs 'phoneme' or 'phone'"
+                )
+            if "start" not in item or "end" not in item:
+                raise ValueError(
+                    "each phoneme alignment needs 'start' and 'end'"
+                )
+            start, end = int(item["start"]), int(item["end"])
+            if not 0 <= start < end <= len(representation):
+                raise ValueError(
+                    f"invalid frame range [{start}, {end}) for utterance {uttid!r}"
+                )
+            previous = alignment[position - 1] if position else None
+            following = (
+                alignment[position + 1]
+                if position + 1 < len(alignment)
+                else None
+            )
+            labels = dict(item)
+            labels["#phone"] = phone
+            labels.setdefault("prev-phone", self._phone_or_boundary(previous))
+            labels.setdefault("next-phone", self._phone_or_boundary(following))
+            labels.setdefault("speaker", "<unknown>")
+            labels["id"] = str(uttid)
+            self.ids.append(uttid)
+            self._features.append(representation[start:end].detach().cpu())
+            self._labels.append(labels)
+
+    @staticmethod
+    def _phone_or_boundary(item: Mapping[str, Any] | None) -> str:
+        if item is None:
+            return "<boundary>"
+        phone = item.get("phoneme", item.get("phone"))
+        if phone is None:
+            raise ValueError(
+                "each phoneme alignment needs 'phoneme' or 'phone'"
+            )
+        return str(phone)
+
+    def summarize(self, field: str | None = None) -> Any:
+        """Compute and return the corpus ABX error rate."""
+        if not self.summary:
+            if not self._features:
+                self.summary = {}
+            else:
+                self.summary = {"abx_error_rate": self._compute_score()}
+        return self.summary.get(field) if field is not None else self.summary
+
+    def write_report(self, filestream: TextIO, **kwargs: dict) -> None:
+        """Write the corpus ABX error rate as a one-row CSV report."""
+        summary = self.summarize()
+        if not summary:
+            return
+        writer = csv.DictWriter(filestream, fieldnames=list(summary))
+        writer.writeheader()
+        writer.writerow(summary)
+
+    def write_reports(self, path: str | PathLike) -> None:
+        """Write the corpus ABX report to ``abxmetric.csv``."""
+        with open(Path(path) / "abxmetric.csv", "w") as report_file:
+            self.write_report(report_file)
+
+    def _compute_score(self) -> float:
+        feature_dim = self._features[0].shape[-1]
+        if any(feature.shape[-1] != feature_dim for feature in self._features):
+            raise ValueError(
+                "all representations must have the same feature size"
+            )
+        indices = {}
+        offsets = []
+        offset = 0
+        for index, feature in enumerate(self._features):
+            next_offset = offset + len(feature)
+            indices[index] = (offset, next_offset)
+            offsets.append(feature)
+            offset = next_offset
+        data = torch.cat(offsets, dim=0).float().contiguous()
+        labels = polars.DataFrame(self._labels)
+        dataset = fastabx.Dataset(
+            labels, fastabx.InMemoryAccessor(indices, data)
+        )
+        subsampler = fastabx.Subsampler(
+            self.max_size_group, self.max_x_across, seed=self.seed
+        )
+        task = fastabx.Task(
+            dataset,
+            on=self.on,
+            by=self.by,
+            across=self.across,
+            subsampler=subsampler,
+        )
+        score = fastabx.Score(task, self.distance)
+        if self.levels is not None:
+            return float(score.collapse(levels=self.levels))
+        return float(score.collapse(weighted=self.weighted))
+
+
+class PhonemePCAMetricStats(SpeechMetricStats):
+    """PCA visualization of phoneme-labelled representations.
+
+    Following Huang et al. (2026), PCA is fitted on the average embedding for
+    each phoneme and all individual examples are then projected into that
+    two-dimensional space. The plot colors examples by phoneme category and
+    draws the per-phoneme means as larger, black-edged markers.
+
+    Arguments
+    ---------
+    phonemes : Sequence[str]
+        Phoneme label for every representation frame that will be appended,
+        in append order.
+    categorization : Mapping[str, str] | Sequence[str]
+        Mapping from phoneme labels to display categories, or one category for
+        each item in ``phonemes``.
+    image_name : str
+        Name of the PNG written by :meth:`write_reports`.
+    data_name : str
+        Name of the HDF5 file written by :meth:`write_reports`.
+    category_colors : Mapping[str, str] | None
+        Optional Matplotlib colors keyed by category.
+    """
+
+    def __init__(
+        self,
+        phonemes: Sequence[str],
+        categorization: Mapping[str, str] | Sequence[str],
+        image_name: str = "phoneme_pca.png",
+        data_name: str = "phoneme_pca.hdf5",
+        category_colors: Mapping[str, str] | None = None,
+    ):
+        self.phonemes = [str(phoneme) for phoneme in phonemes]
+        if isinstance(categorization, Mapping):
+            self.categorization = {
+                str(phoneme): str(category)
+                for phoneme, category in categorization.items()
+            }
+        else:
+            if len(categorization) != len(self.phonemes):
+                raise ValueError(
+                    "categorization must contain one category per phoneme"
+                )
+            self.categorization = {}
+            for phoneme, category in zip(self.phonemes, categorization):
+                category = str(category)
+                if (
+                    phoneme in self.categorization
+                    and self.categorization[phoneme] != category
+                ):
+                    raise ValueError(
+                        f"phoneme {phoneme!r} has multiple categories"
+                    )
+                self.categorization[phoneme] = category
+        self.image_name = image_name
+        self.data_name = data_name
+        self.category_colors = dict(category_colors or {})
+        self.clear()
+
+    def clear(self) -> None:
+        """Discard accumulated representations and fitted PCA state."""
+        self.ids = []
+        self._features = []
+        self._phoneme_offset = 0
+        self._pca = None
+        self.summary = {}
+
+    def append(
+        self,
+        ids: list,
+        features: torch.Tensor,
+        length: torch.Tensor | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Accumulate phoneme-labelled embeddings.
+
+        ``features`` may be ``(examples, dimensions)`` or
+        ``(batch, frames, dimensions)``. For batched padded input, ``length``
+        contains SpeechBrain-style relative frame lengths. Labels are consumed
+        from ``phonemes`` in the same order as the unpadded feature frames.
+        """
+        if features.ndim == 2:
+            if length is not None:
+                raise ValueError("length is only valid for 3D batched features")
+            feature_parts = [features]
+            if len(ids) == len(features):
+                example_ids = [str(item) for item in ids]
+            elif len(ids) == 1:
+                example_ids = [str(ids[0])] * len(features)
+            else:
+                raise ValueError(
+                    "ids must contain one ID per example or one batch ID"
+                )
+        elif features.ndim == 3:
+            if len(ids) != len(features):
+                raise ValueError("ids must contain one ID per batch element")
+            if length is not None and len(length) != len(features):
+                raise ValueError(
+                    "length must contain one item per batch element"
+                )
+            feature_parts = (
+                undo_padding(features, length)
+                if length is not None
+                else list(features)
+            )
+            example_ids = [
+                str(uttid)
+                for uttid, part in zip(ids, feature_parts)
+                for _ in range(len(part))
+            ]
+        else:
+            raise ValueError(
+                "features must have shape (examples, dimensions) or "
+                "(batch, frames, dimensions)"
+            )
+
+        flat_features = torch.cat(feature_parts, dim=0).detach().cpu()
+        next_offset = self._phoneme_offset + len(flat_features)
+        if next_offset > len(self.phonemes):
+            raise ValueError(
+                "more feature examples were appended than phoneme labels"
+            )
+        labels = self.phonemes[self._phoneme_offset : next_offset]
+        missing = sorted(set(labels) - self.categorization.keys())
+        if missing:
+            raise ValueError(f"phonemes missing from categorization: {missing}")
+        self._features.append(flat_features)
+        self.ids.extend(example_ids)
+        self._phoneme_offset = next_offset
+        self._pca = None
+        self.summary = {}
+
+    def summarize(self, field: str | None = None) -> Any:
+        """Return dataset size and fitted PCA explained-variance statistics."""
+        pca = self._fit_pca()
+        if not self.summary:
+            self.summary = {
+                "num_examples": len(pca["phonemes"]),
+                "num_phonemes": len(pca["phoneme_names"]),
+                "pc1_explained_variance_ratio": float(
+                    pca["explained_variance_ratio"][0]
+                ),
+                "pc2_explained_variance_ratio": float(
+                    pca["explained_variance_ratio"][1]
+                ),
+            }
+        return self.summary.get(field) if field is not None else self.summary
+
+    def write_report(self, filestream: TextIO, **kwargs: dict) -> None:
+        """Write PCA summary statistics as a one-row CSV report."""
+        summary = self.summarize()
+        writer = csv.DictWriter(filestream, fieldnames=list(summary))
+        writer.writeheader()
+        writer.writerow(summary)
+
+    def write_reports(self, path: str | PathLike) -> None:
+        """Write the PCA image and its complete reproducibility dataset."""
+        path = Path(path)
+        path.mkdir(parents=True, exist_ok=True)
+        pca = self._fit_pca()
+        colors = self._plot(path / self.image_name, pca)
+        self._write_hdf5(path / self.data_name, pca, colors)
+
+    def _fit_pca(self) -> dict[str, Any]:
+        if self._pca is not None:
+            return self._pca
+        if not self._features:
+            raise ValueError("no features have been appended")
+        if self._phoneme_offset != len(self.phonemes):
+            raise ValueError(
+                f"received {self._phoneme_offset} feature examples for "
+                f"{len(self.phonemes)} phoneme labels"
+            )
+        features = torch.cat(self._features, dim=0).float().numpy()
+        if not np.isfinite(features).all():
+            raise ValueError("features must contain only finite values")
+        phonemes = np.asarray(self.phonemes, dtype=object)
+        phoneme_names = np.asarray(
+            list(dict.fromkeys(self.phonemes)), dtype=object
+        )
+        if len(phoneme_names) < 2:
+            raise ValueError("PCA requires examples from at least two phonemes")
+        phoneme_means = np.stack(
+            [
+                features[phonemes == phoneme].mean(axis=0)
+                for phoneme in phoneme_names
+            ]
+        )
+        if min(phoneme_means.shape) < 2:
+            raise ValueError("PCA requires at least two feature dimensions")
+
+        pca_mean = phoneme_means.mean(axis=0)
+        centered_means = phoneme_means - pca_mean
+        _, singular_values, right_singular_vectors = np.linalg.svd(
+            centered_means, full_matrices=False
+        )
+        components = right_singular_vectors[:2]
+        explained_variance = singular_values[:2] ** 2 / (len(phoneme_means) - 1)
+        total_variance = (singular_values**2).sum()
+        if total_variance == 0:
+            raise ValueError("phoneme mean embeddings have zero variance")
+        explained_variance_ratio = singular_values[:2] ** 2 / total_variance
+        projected_examples = (features - pca_mean) @ components.T
+        projected_phoneme_means = centered_means @ components.T
+        categories = np.asarray(
+            [self.categorization[phoneme] for phoneme in self.phonemes],
+            dtype=object,
+        )
+        phoneme_categories = np.asarray(
+            [self.categorization[phoneme] for phoneme in phoneme_names],
+            dtype=object,
+        )
+        self._pca = {
+            "features": features,
+            "phonemes": phonemes,
+            "categories": categories,
+            "phoneme_names": phoneme_names,
+            "phoneme_categories": phoneme_categories,
+            "phoneme_means": phoneme_means,
+            "pca_mean": pca_mean,
+            "components": components,
+            "explained_variance": explained_variance,
+            "explained_variance_ratio": explained_variance_ratio,
+            "projected_examples": projected_examples,
+            "projected_phoneme_means": projected_phoneme_means,
+        }
+        return self._pca
+
+    def _category_color_map(self, categories: np.ndarray) -> dict[str, Any]:
+        category_names = list(dict.fromkeys(categories.tolist()))
+        cmap = plt.get_cmap("tab10")
+        return {
+            category: self.category_colors.get(category, cmap(index % 10))
+            for index, category in enumerate(category_names)
+        }
+
+    def _plot(self, image_path: Path, pca: dict[str, Any]) -> dict[str, Any]:
+        matplotlib.use("Agg")
+        colors = self._category_color_map(pca["categories"])
+        figure, axis = plt.subplots(figsize=(8, 8))
+        for category, color in colors.items():
+            mask = pca["categories"] == category
+            axis.scatter(
+                pca["projected_examples"][mask, 0],
+                pca["projected_examples"][mask, 1],
+                color=color,
+                s=8,
+                alpha=0.2,
+                edgecolors="none",
+                label=category,
+            )
+            mean_mask = pca["phoneme_categories"] == category
+            axis.scatter(
+                pca["projected_phoneme_means"][mean_mask, 0],
+                pca["projected_phoneme_means"][mean_mask, 1],
+                color=color,
+                s=55,
+                edgecolors="black",
+                linewidths=0.8,
+                zorder=3,
+            )
+        axis.set_xlabel("Principal Component 1")
+        axis.set_ylabel("Principal Component 2")
+        axis.legend(frameon=True)
+        figure.tight_layout()
+        figure.savefig(image_path, dpi=200, bbox_inches="tight")
+        plt.close(figure)
+        return colors
+
+    def _write_hdf5(
+        self,
+        data_path: Path,
+        pca: dict[str, Any],
+        colors: Mapping[str, Any],
+    ) -> None:
+        string_type = h5py.string_dtype(encoding="utf-8")
+        with h5py.File(data_path, "w") as output:
+            output.attrs["schema_version"] = 1
+            output.attrs["pca_fit_data"] = "per-phoneme mean embeddings"
+            raw = output.create_group("raw")
+            raw.create_dataset("embeddings", data=pca["features"])
+            raw.create_dataset(
+                "phonemes", data=pca["phonemes"], dtype=string_type
+            )
+            raw.create_dataset(
+                "categories", data=pca["categories"], dtype=string_type
+            )
+            raw.create_dataset(
+                "ids",
+                data=np.asarray(self.ids, dtype=object),
+                dtype=string_type,
+            )
+
+            fitted = output.create_group("pca")
+            fitted.create_dataset("mean", data=pca["pca_mean"])
+            fitted.create_dataset("components", data=pca["components"])
+            fitted.create_dataset(
+                "explained_variance", data=pca["explained_variance"]
+            )
+            fitted.create_dataset(
+                "explained_variance_ratio",
+                data=pca["explained_variance_ratio"],
+            )
+            fitted.create_dataset(
+                "projected_examples", data=pca["projected_examples"]
+            )
+            fitted.create_dataset(
+                "phoneme_names", data=pca["phoneme_names"], dtype=string_type
+            )
+            fitted.create_dataset(
+                "phoneme_categories",
+                data=pca["phoneme_categories"],
+                dtype=string_type,
+            )
+            fitted.create_dataset(
+                "phoneme_mean_embeddings", data=pca["phoneme_means"]
+            )
+            fitted.create_dataset(
+                "projected_phoneme_means",
+                data=pca["projected_phoneme_means"],
+            )
+
+            plot = output.create_group("plot")
+            category_names = np.asarray(list(colors), dtype=object)
+            plot.create_dataset(
+                "category_names", data=category_names, dtype=string_type
+            )
+            plot.create_dataset(
+                "category_rgba",
+                data=np.asarray(
+                    [matplotlib.colors.to_rgba(colors[name]) for name in colors]
+                ),
+            )
+
+
 class Transcriber(ABC):
     """An ASR transcriber wrapper"""
+
     @abstractmethod
     def transcribe(
         self,
         wavs: torch.Tensor,
         length: torch.Tensor,
         sample_rate: int,
-        language: str = None
+        language: str = None,
     ) -> list:
         """Makes an ASR prediction
 
@@ -309,7 +847,7 @@ class Transcriber(ABC):
 
 class WhisperTranscriber(Transcriber):
     """A Transcriber implementation for Whisper
-    
+
     Attributes
     ----------
     source : str | None
@@ -334,6 +872,7 @@ class WhisperTranscriber(Transcriber):
 
         "device": the device identifier
     """
+
     def __init__(
         self,
         source: str | None = None,
@@ -377,7 +916,7 @@ class WhisperTranscriber(Transcriber):
         wavs: torch.Tensor,
         length: torch.Tensor,
         sample_rate: int,
-        language: str = None
+        language: str = None,
     ) -> list:
         """Makes an ASR prediction
 
@@ -399,15 +938,13 @@ class WhisperTranscriber(Transcriber):
         """
         if self.unbatch:
             full_length = torch.ones(1, device=wavs.device)
-            wavs = undo_padding(
-                wavs, length
-            )
+            wavs = undo_padding(wavs, length)
             result = [
                 self._transcribe(
                     wavs=wavs_item.unsqueeze(0),
                     length=full_length,
                     sample_rate=sample_rate,
-                    language=language
+                    language=language,
                 )[0]
                 for wavs_item in wavs
             ]
@@ -416,7 +953,7 @@ class WhisperTranscriber(Transcriber):
                 wavs=wavs,
                 length=length,
                 sample_rate=sample_rate,
-                language=language
+                language=language,
             )
         return result
 
@@ -425,7 +962,7 @@ class WhisperTranscriber(Transcriber):
         wavs: torch.Tensor,
         length: torch.Tensor,
         sample_rate: int,
-        language: str = None
+        language: str = None,
     ) -> list:
         """Makes an ASR prediction
 
@@ -495,18 +1032,18 @@ class ASRStats(SpeechMetricStats):
     run_opts : dict | None
         Run options for the transcriber
     """
+
     def __init__(
         self,
         transcriber: Transcriber | Callable | None = None,
         save_path: str | PathLike | None = None,
-        run_opts: dict | None = None
+        run_opts: dict | None = None,
     ):
         self.ids = []
         self.metrics = self._init_metrics()
         if transcriber is None:
             self.transcriber = WhisperTranscriber(
-                save_path=save_path,
-                run_opts=run_opts
+                save_path=save_path, run_opts=run_opts
             )
         elif isinstance(transcriber, Transcriber):
             self.transcriber = transcriber
@@ -540,7 +1077,7 @@ class ASRStats(SpeechMetricStats):
         length_ref: torch.Tensor | None = None,
         sample_rate: int | None = None,
         sample_rate_ref: int | None = None,
-        language: str | None = None
+        language: str | None = None,
     ):
         """Evaluates a batch of samples
 
@@ -569,10 +1106,7 @@ class ASRStats(SpeechMetricStats):
         if sample_rate_ref is None:
             sample_rate_ref = sample_rate
         predictions = self.transcriber.transcribe(
-            wavs=wavs,
-            length=length,
-            sample_rate=sample_rate,
-            language=language
+            wavs=wavs, length=length, sample_rate=sample_rate, language=language
         )
         predictions_words = self._split_words(predictions)
         text_words = self._split_words(text)
@@ -588,7 +1122,7 @@ class ASRStats(SpeechMetricStats):
             ids,
             predictions_words,
             predictions_ref_words,
-            text_words
+            text_words,
         )
 
     def _update_metrics(
@@ -597,7 +1131,7 @@ class ASRStats(SpeechMetricStats):
         ids: list,
         predictions_words: list,
         predictions_ref_words: list,
-        text_words: list
+        text_words: list,
     ):
         for key, metric in metrics.items():
             target_kind = ASR_METRIC_TARGETS[key]
@@ -660,11 +1194,7 @@ class ASRStats(SpeechMetricStats):
         self.model = self.model.to(device)
         return self
 
-    def write_report(
-        self,
-        filestream: TextIO,
-        **kwargs: dict
-    ):
+    def write_report(self, filestream: TextIO, **kwargs: dict):
         """Write metric statistics to a file-like object.
 
         Arguments
@@ -816,7 +1346,7 @@ class UTMOSStats(SingleMetricStats):
         length_ref: torch.Tensor | None = None,
         sample_rate: int | None = None,
         sample_rate_ref: int | None = None,
-        language: str | None = None
+        language: str | None = None,
     ):
         """Evaluates a batch of samples
 
@@ -1377,6 +1907,7 @@ class NISQAStats(SingleMetricStats):
     run_opts : dict | None
         Run options (e.g., device) used when instantiating the metric.
     """
+
     def __init__(
         self,
         hop_length: float = 0.01,
@@ -1413,7 +1944,7 @@ class NISQAStats(SingleMetricStats):
         length_ref: torch.Tensor | None = None,
         sample_rate: int | None = None,
         sample_rate_ref: int | None = None,
-        language: str | None = None
+        language: str | None = None,
     ):
         """Evaluates a batch of samples
 
@@ -1447,9 +1978,13 @@ class NISQAStats(SingleMetricStats):
             * self.seg_hop
         )
         wavs = wavs[..., :max_wav_length]
-        results = nisqa.non_intrusive_speech_quality_assessment(
-            wavs, sample_rate
-        ).detach().to("cpu").numpy().tolist()
+        results = (
+            nisqa.non_intrusive_speech_quality_assessment(wavs, sample_rate)
+            .detach()
+            .to("cpu")
+            .numpy()
+            .tolist()
+        )
         scores = []
         for mos, noisiness, discontinuity, coloration, loudness in results:
             item_scores = {
@@ -1479,13 +2014,14 @@ class SpkSimECAPATDNNStats(SingleMetricStats):
     run_opts : dict | None
         The run options (the device, etc)
     """
+
     def __init__(
         self,
         source: str,
         save_path: str | PathLike = None,
         sample_rate: int = 16000,
         model_sample_rate: int = 16000,
-        run_opts: dict | None = None
+        run_opts: dict | None = None,
     ):
         super().__init__()
         self.sample_rate = sample_rate
@@ -1508,7 +2044,7 @@ class SpkSimECAPATDNNStats(SingleMetricStats):
         length_ref: torch.Tensor | None = None,
         sample_rate: int | None = None,
         sample_rate_ref: int | None = None,
-        language: str | None = None
+        language: str | None = None,
     ):
         """Evaluates a batch of samples
 
@@ -1542,18 +2078,14 @@ class SpkSimECAPATDNNStats(SingleMetricStats):
             sample_rate = self.sample_rate
         if sample_rate != self.model_sample_rate:
             wavs = torchaudio.functional.resample(
-                wavs,
-                sample_rate,
-                self.model_sample_rate
+                wavs, sample_rate, self.model_sample_rate
             )
 
         if sample_rate_ref is None:
             sample_rate_ref = self.sample_rate
         if sample_rate_ref != self.model_sample_rate:
             wavs_ref = torchaudio.functional.resample(
-                wavs_ref,
-                sample_rate_ref,
-                self.model_sample_rate
+                wavs_ref, sample_rate_ref, self.model_sample_rate
             )
 
         assert self.model is not None
@@ -1587,6 +2119,7 @@ class SpkSimWavLMStats(SingleMetricStats):
     run_opts : dict | None
         The run options (the device, etc)
     """
+
     def __init__(
         self,
         source: str = SPKSIM_WAVLM_DEFAULT_MODEL_HUB,
@@ -1619,7 +2152,7 @@ class SpkSimWavLMStats(SingleMetricStats):
         length_ref: torch.Tensor | None = None,
         sample_rate: int | None = None,
         sample_rate_ref: int | None = None,
-        language: str | None = None
+        language: str | None = None,
     ):
         """Evaluates a batch of samples
 
@@ -1653,18 +2186,14 @@ class SpkSimWavLMStats(SingleMetricStats):
             sample_rate = self.sample_rate
         if sample_rate != self.model_sample_rate:
             wavs = torchaudio.functional.resample(
-                wavs,
-                sample_rate,
-                self.model_sample_rate
+                wavs, sample_rate, self.model_sample_rate
             )
 
         if sample_rate_ref is None:
             sample_rate_ref = self.sample_rate
         if sample_rate_ref != self.model_sample_rate:
             wavs_ref = torchaudio.functional.resample(
-                wavs_ref,
-                sample_rate_ref,
-                self.model_sample_rate
+                wavs_ref, sample_rate_ref, self.model_sample_rate
             )
 
         self.model.to(wavs.device)
@@ -1715,18 +2244,18 @@ class SpeechBLEUStats(SpeechMetricStats):
     run_opts : dict | None
         Run options for the transcriber
     """
+
     def __init__(
         self,
         transcriber: Transcriber | Callable | None = None,
         save_path: str | PathLike | None = None,
-        run_opts: dict | None = None
+        run_opts: dict | None = None,
     ):
         self.bleu = bleu.BLEUStats()
         self.ids = []
         if transcriber is None:
             self.transcriber = WhisperTranscriber(
-                save_path=save_path,
-                run_opts=run_opts
+                save_path=save_path, run_opts=run_opts
             )
         elif isinstance(transcriber, Transcriber):
             self.transcriber = transcriber
@@ -1771,22 +2300,15 @@ class SpeechBLEUStats(SpeechMetricStats):
         """
         self.ids.extend(ids)
         text = self.transcriber.transcribe(
-            wavs=wavs,
-            length=length,
-            sample_rate=sample_rate,
-            language=language
+            wavs=wavs, length=length, sample_rate=sample_rate, language=language
         )
         text_ref = self.transcriber.transcribe(
             wavs=wavs_ref,
             length=length_ref,
             sample_rate=sample_rate,
-            language=language
+            language=language,
         )
-        self.bleu.append(
-            ids=ids,
-            predict=text,
-            targets=[text_ref]
-        )
+        self.bleu.append(ids=ids, predict=text, targets=[text_ref])
 
     def summarize(self, field: str | None = None) -> Any:
         """Computes the summary if not already computed and returns

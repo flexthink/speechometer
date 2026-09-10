@@ -3,7 +3,10 @@ name = "speechometer"
 version = "0.0.1"
 license-files = ["LICENSE", "LICENSES/*.txt", "NOTICE"]
 dependencies = [
+    "fastabx",
+    "h5py",
     "librosa",
+    "matplotlib",
     "numpy",
     "onnxruntime",
     "speechbrain @ git+https://github.com/speechbrain/speechbrain.git@develop",
@@ -11,6 +14,11 @@ dependencies = [
     "torchaudio",
     "torchmetrics[audio]",
     "transformers",
+]
+
+[project.optional-dependencies]
+zerospeech2021 = [
+    "zerospeech2021 @ git+https://github.com/zerospeech/zerospeech2021.git@199624adfba52901bab564b076fe7d4a63f47ddb",
 ]
 
 [tool.black]

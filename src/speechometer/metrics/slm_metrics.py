@@ -6,6 +6,7 @@ requested. Install it from a checkout with ``pip install --no-build-isolation
 """
 
 import importlib
+import csv
 from os import PathLike
 from pathlib import Path
 import tempfile
@@ -17,7 +18,46 @@ import torch
 from speechometer.metrics.speech_metrics import SpeechMetricStats
 
 
-class SWUGGYStats(SpeechMetricStats):
+class _PersistentZeroSpeechScores:
+    """Durably store whitespace-delimited ZeroSpeech score submissions."""
+
+    score_file: Path | None = None
+
+    def set_score_file(self, path: str | PathLike) -> None:
+        """Load an existing submission, or create one for batch-by-batch appends."""
+        self.score_file = Path(path)
+        self.score_file.parent.mkdir(parents=True, exist_ok=True)
+        self.clear()
+        if not self.score_file.exists():
+            self.score_file.touch()
+            return
+        with self.score_file.open(encoding="utf-8", newline="") as stream:
+            rows = list(csv.reader(stream, delimiter=" "))
+        for row in rows:
+            if not row:
+                continue
+            if len(row) != 2 or not row[0]:
+                raise ValueError(f"Invalid score row in {self.score_file}: {row}")
+            self.ids.append(row[0])
+            self.scores.append(float(row[1]))
+        if len(set(self.ids)) != len(self.ids):
+            raise ValueError(f"Duplicate IDs in {self.score_file}")
+
+    def _append_scores(self, ids: list[str], scores: list[float]) -> None:
+        if self.score_file is None:
+            return
+        with self.score_file.open("a", encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream, delimiter=" ", lineterminator="\n")
+            writer.writerows(zip(ids, scores))
+            stream.flush()
+
+    def _write_scores(self, path: Path) -> None:
+        with path.open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream, delimiter=" ", lineterminator="\n")
+            writer.writerows(zip(self.ids, self.scores))
+
+
+class SWUGGYStats(_PersistentZeroSpeechScores, SpeechMetricStats):
     """Official ZeroSpeech 2021 sWUGGY lexical evaluation.
 
     ``append(ids, scores)`` accumulates one language-model score per challenge
@@ -54,6 +94,7 @@ class SWUGGYStats(SpeechMetricStats):
             raise ValueError("ids and scores must have the same length")
         if len(set(ids)) != len(ids):
             raise ValueError("ids must not contain duplicates within a batch")
+        checked_ids, checked_scores = [], []
         for uttid, score in zip(ids, values):
             if not isinstance(uttid, str) or not uttid or any(
                 char.isspace() for char in uttid
@@ -64,10 +105,13 @@ class SWUGGYStats(SpeechMetricStats):
             score = float(score)
             if not np.isfinite(score):
                 raise ValueError("sWUGGY scores must be finite")
-            self.ids.append(uttid)
-            self.scores.append(score)
-        if len(set(self.ids)) != len(self.ids):
+            checked_ids.append(uttid)
+            checked_scores.append(score)
+        if len(set(checked_ids)) != len(checked_ids) or set(self.ids).intersection(checked_ids):
             raise ValueError("an sWUGGY ID was appended more than once")
+        self._append_scores(checked_ids, checked_scores)
+        self.ids.extend(checked_ids)
+        self.scores.extend(checked_scores)
         self.summary = {}
         self._by_pair = self._by_frequency = self._by_length = None
 
@@ -89,13 +133,10 @@ class SWUGGYStats(SpeechMetricStats):
                     "SWUGGYStats requires the zerospeech2021 extra."
                 ) from error
             raise
-        with tempfile.TemporaryDirectory(
-            prefix="speechometer-swuggy-"
-        ) as directory:
-            submission_file = Path(directory) / "scores.txt"
-            with submission_file.open("w", encoding="utf-8") as stream:
-                for uttid, score in zip(self.ids, self.scores):
-                    stream.write(f"{uttid} {score:.17g}\\n")
+        with tempfile.TemporaryDirectory(prefix="speechometer-swuggy-") as directory:
+            submission_file = self.score_file or Path(directory) / "scores.csv"
+            if self.score_file is None:
+                self._write_scores(submission_file)
             by_pair, by_frequency, by_length = lexical.evaluate(
                 self.gold_file, submission_file
             )
@@ -128,7 +169,7 @@ class SWUGGYStats(SpeechMetricStats):
         self._by_length.to_csv(path / "swuggy_by_length.csv", index=False)
 
 
-class SBLIMPStats(SpeechMetricStats):
+class SBLIMPStats(_PersistentZeroSpeechScores, SpeechMetricStats):
     """Official ZeroSpeech 2021 sBLIMP syntactic evaluation.
 
     ``append(ids, scores)`` accumulates one language-model score per challenge
@@ -164,6 +205,7 @@ class SBLIMPStats(SpeechMetricStats):
             raise ValueError("ids and scores must have the same length")
         if len(set(ids)) != len(ids):
             raise ValueError("ids must not contain duplicates within a batch")
+        checked_ids, checked_scores = [], []
         for uttid, score in zip(ids, values):
             if not isinstance(uttid, str) or not uttid or any(
                 char.isspace() for char in uttid
@@ -174,10 +216,13 @@ class SBLIMPStats(SpeechMetricStats):
             score = float(score)
             if not np.isfinite(score):
                 raise ValueError("sBLIMP scores must be finite")
-            self.ids.append(uttid)
-            self.scores.append(score)
-        if len(set(self.ids)) != len(self.ids):
+            checked_ids.append(uttid)
+            checked_scores.append(score)
+        if len(set(checked_ids)) != len(checked_ids) or set(self.ids).intersection(checked_ids):
             raise ValueError("an sBLIMP ID was appended more than once")
+        self._append_scores(checked_ids, checked_scores)
+        self.ids.extend(checked_ids)
+        self.scores.extend(checked_scores)
         self.summary = {}
         self._by_pair = self._by_type = None
 
@@ -199,13 +244,10 @@ class SBLIMPStats(SpeechMetricStats):
                     "SBLIMPStats requires the zerospeech2021 extra."
                 ) from error
             raise
-        with tempfile.TemporaryDirectory(
-            prefix="speechometer-sblimp-"
-        ) as directory:
-            submission_file = Path(directory) / "scores.txt"
-            with submission_file.open("w", encoding="utf-8") as stream:
-                for uttid, score in zip(self.ids, self.scores):
-                    stream.write(f"{uttid} {score:.17g}\\n")
+        with tempfile.TemporaryDirectory(prefix="speechometer-sblimp-") as directory:
+            submission_file = self.score_file or Path(directory) / "scores.csv"
+            if self.score_file is None:
+                self._write_scores(submission_file)
             by_pair, by_type = syntactic.evaluate(
                 self.gold_file, submission_file
             )
@@ -262,6 +304,48 @@ class TSCStats(SpeechMetricStats):
         self.scores = []
         self.summary = {}
 
+    def set_score_file(self, path: str | PathLike) -> None:
+        """Load or create the durable, resumable tSC score CSV."""
+        self.score_file = Path(path)
+        self.score_file.parent.mkdir(parents=True, exist_ok=True)
+        self.clear()
+        fields = ["id", "positive_score", "negative_score", "correct"]
+        if not self.score_file.exists():
+            with self.score_file.open("w", encoding="utf-8", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=fields)
+                writer.writeheader()
+                stream.flush()
+            return
+        with self.score_file.open(encoding="utf-8", newline="") as stream:
+            reader = csv.DictReader(stream)
+            if reader.fieldnames != fields:
+                raise ValueError(f"Invalid tSC score header in {self.score_file}")
+            for row in reader:
+                uttid = row["id"]
+                self.ids.append(uttid)
+                self.scores.append(
+                    {
+                        "positive_score": float(row["positive_score"]),
+                        "negative_score": float(row["negative_score"]),
+                        "correct": float(row["correct"]),
+                    }
+                )
+        if len(set(self.ids)) != len(self.ids):
+            raise ValueError(f"Duplicate IDs in {self.score_file}")
+
+    def _append_scores(self, ids: list[str], scores: list[dict]) -> None:
+        if not hasattr(self, "score_file"):
+            return
+        with self.score_file.open("a", encoding="utf-8", newline="") as stream:
+            writer = csv.DictWriter(
+                stream,
+                fieldnames=["id", "positive_score", "negative_score", "correct"],
+            )
+            writer.writerows(
+                {"id": uttid, **score} for uttid, score in zip(ids, scores)
+            )
+            stream.flush()
+
     def append(
         self,
         ids: list,
@@ -286,6 +370,7 @@ class TSCStats(SpeechMetricStats):
             raise ValueError("ids must not contain duplicates within a batch")
         if len(set(self.ids).intersection(ids)):
             raise ValueError("a tSC ID was appended more than once")
+        checked_ids, checked_scores = [], []
         for uttid, positive_score, negative_score in zip(
             ids, positive, negative
         ):
@@ -307,14 +392,19 @@ class TSCStats(SpeechMetricStats):
                     if positive_score > negative_score
                     else self.tie_score
                 )
-            self.ids.append(uttid)
-            self.scores.append(
+            checked_ids.append(uttid)
+            checked_scores.append(
                 {
                     "positive_score": positive_score,
                     "negative_score": negative_score,
                     "correct": correct,
                 }
             )
+        if len(set(self.ids).intersection(checked_ids)):
+            raise ValueError("a tSC ID was appended more than once")
+        self._append_scores(checked_ids, checked_scores)
+        self.ids.extend(checked_ids)
+        self.scores.extend(checked_scores)
         self.summary = {}
 
     @staticmethod

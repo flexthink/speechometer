@@ -3,7 +3,6 @@ name = "speechometer"
 version = "0.0.1"
 license-files = ["LICENSE", "LICENSES/*.txt", "NOTICE"]
 dependencies = [
-    "fastabx",
     "h5py",
     "librosa",
     "matplotlib",
@@ -17,6 +16,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+fastabx = [
+    "fastabx",
+]
 zerospeech2021 = [
     "zerospeech2021 @ git+https://github.com/zerospeech/zerospeech2021.git@199624adfba52901bab564b076fe7d4a63f47ddb",
 ]

@@ -55,7 +55,18 @@ def descriptive_statistics(
     else:
         values = torch.tensor([item[key] for item in items])
     quantiles = torch.tensor([0.25, 0.5, 0.75])
-    q1, median, q3 = values.quantile(quantiles)
+    if values.isinf().any() and not values.isnan().any():
+        # Linear interpolation with an infinite endpoint is infinite except
+        # at an exact finite rank. torch.lerp can return NaN for these cases.
+        ordered = values.sort().values
+        ranks = quantiles * (len(ordered) - 1)
+        lower = ordered[ranks.floor().long()]
+        upper = ordered[ranks.ceil().long()]
+        fraction = ranks.frac()
+        interpolated = lower * (1 - fraction) + upper * fraction
+        q1, median, q3 = torch.where(fraction == 0, lower, interpolated)
+    else:
+        q1, median, q3 = values.quantile(quantiles)
     stats = {
         "mean": values.mean(),
         "std": values.std(),
@@ -64,7 +75,7 @@ def descriptive_statistics(
         "median": median,
         "q1": q1,
         "q3": q3,
-        "iqr": q3 - q1,
+        "iqr": torch.where(q3 == q1, torch.zeros_like(q3), q3 - q1),
     }
     return {
         f"{result_key}_{stat_key}": value.item()

@@ -14,6 +14,8 @@ Authors
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 import csv
+from functools import wraps
+from itertools import groupby
 import json
 import os
 from os import PathLike
@@ -107,6 +109,60 @@ def _pesq_has_no_utterances(error: Exception) -> bool:
         isinstance(error, ValueError)
         and str(error) == "cannot convert float NaN to integer"
     )
+
+
+def _has_audio(wavs, length):
+    if wavs.size(-1) == 0:
+        return torch.zeros(len(wavs), dtype=torch.bool, device=wavs.device)
+    if length is None:
+        return torch.ones(len(wavs), dtype=torch.bool, device=wavs.device)
+    return (length.to(wavs.device) * wavs.size(-1)).round() > 0
+
+
+def _skip_empty_audio(*, paired=False, shared_reference_length=False):
+    """Keep empty utterances out of waveform backends, preserving report order."""
+    def decorate(append):
+        @wraps(append)
+        def wrapped(
+            self,
+            ids,
+            wavs,
+            length,
+            text=None,
+            wavs_ref=None,
+            length_ref=None,
+            sample_rate=None,
+            sample_rate_ref=None,
+            language=None,
+        ):
+            valid = _has_audio(wavs, length)
+            if paired and wavs_ref is not None:
+                ref_length = length_ref
+                if ref_length is None and shared_reference_length:
+                    ref_length = length
+                valid &= _has_audio(wavs_ref, ref_length).to(valid.device)
+
+            stop = 0
+            for has_audio, group in groupby(valid.tolist()):
+                start = stop
+                stop += sum(1 for _ in group)
+                rows = slice(start, stop)
+                batch_text = text[rows] if text is not None else None
+                if has_audio:
+                    append(
+                        self, ids[rows], wavs[rows],
+                        length[rows] if length is not None else None,
+                        batch_text,
+                        wavs_ref[rows] if wavs_ref is not None else None,
+                        length_ref[rows] if length_ref is not None else None,
+                        sample_rate, sample_rate_ref, language,
+                    )
+                else:
+                    self._append_empty(ids[rows], batch_text)
+
+        return wrapped
+
+    return decorate
 
 
 class SpeechMetricStats(MetricStats, ABC):
@@ -217,6 +273,9 @@ class SingleMetricStats(SpeechMetricStats):
         self.clear()
         self.report_key = type(self).__name__.replace("Stats", "").lower()
 
+    def _append_empty(self, ids: list, text: list | None) -> None:
+        self.append_scores(ids, [self.empty_scores.copy() for _ in ids])
+
     def append_scores(
         self, ids: list, scores: torch.Tensor | list, key: str = "score"
     ) -> None:
@@ -237,6 +296,7 @@ class SingleMetricStats(SpeechMetricStats):
             scores = [{key: score} for score in scores.cpu().tolist()]
         self.scores.extend(scores)
         self.ids.extend(ids)
+        self.summary = {}
 
     def write_report(self, filestream: TextIO, **kwargs: dict) -> None:
         """Outputs a detailed CSV report for the metric
@@ -845,6 +905,33 @@ class Transcriber(ABC):
         pass
 
 
+class CachedWhisper(Whisper):
+    """Load Whisper's tokenizer from save_path, including older split caches."""
+
+    def __init__(self, source, save_path, *args, **kwargs):
+        self._tokenizer_cache_dir = save_path
+        super().__init__(source, save_path, *args, **kwargs)
+
+    def load_tokenizer(self, source, **kwargs):
+        # SpeechBrain does not pass save_path to this hook. Reuse the loaded
+        # config: recent AutoTokenizer versions also require config.json,
+        # which older downloads kept only in the model cache.
+        kwargs["config"] = self.model.config
+        cache_dirs = list(dict.fromkeys((self._tokenizer_cache_dir, None)))
+        for cache_dir in cache_dirs:
+            try:
+                self.tokenizer = AutoTokenizer.from_pretrained(
+                    source, cache_dir=cache_dir, local_files_only=True, **kwargs
+                )
+                return
+            except OSError:
+                pass
+        # Only fetch after checking both caches. HF_HUB_OFFLINE still applies.
+        self.tokenizer = AutoTokenizer.from_pretrained(
+            source, cache_dir=self._tokenizer_cache_dir, **kwargs
+        )
+
+
 class WhisperTranscriber(Transcriber):
     """A Transcriber implementation for Whisper
 
@@ -893,7 +980,7 @@ class WhisperTranscriber(Transcriber):
         if model is not None:
             self.model = model
         else:
-            self.model = Whisper(
+            self.model = CachedWhisper(
                 source,
                 save_path,
                 sample_rate,
@@ -1066,6 +1153,7 @@ class ASRStats(SpeechMetricStats):
             metric.clear()
         self.summary = {}
 
+    @_skip_empty_audio(paired=True)
     @torch.no_grad()
     def append(
         self,
@@ -1124,6 +1212,16 @@ class ASRStats(SpeechMetricStats):
             predictions_ref_words,
             text_words,
         )
+
+    def _append_empty(self, ids: list, text: list | None) -> None:
+        # No transcript can be produced for an empty waveform. Use the label
+        # for all four error rates and count every reference token as deleted.
+        labels = text if text is not None else [""] * len(ids)
+        targets = [
+            normalize(label).split() or ["<missing>"] for label in labels
+        ]
+        self.ids.extend(ids)
+        self._update_metrics(self.metrics, ids, [[] for _ in ids], targets, targets)
 
     def _update_metrics(
         self,
@@ -1269,6 +1367,8 @@ class UTMOSStats(SingleMetricStats):
         Run options when instantiating the metric
     """
 
+    empty_scores = {"score": 1.0}
+
     def __init__(
         self,
         sample_rate: int = 16000,
@@ -1335,6 +1435,7 @@ class UTMOSStats(SingleMetricStats):
             if device:
                 self.model.to(device)
 
+    @_skip_empty_audio()
     @torch.no_grad()
     def append(
         self,
@@ -1372,7 +1473,7 @@ class UTMOSStats(SingleMetricStats):
             The language identifier, if applicable
         """
         if wavs.dim() > 2:
-            wavs = wavs.squeeze()
+            wavs = wavs.squeeze(1)
 
         # Resample
         hyp_audio = wavs
@@ -1425,6 +1526,8 @@ class DNSMOSStats(SingleMetricStats):
         Path to the DNSMOS P.808 ONNX model.
     """
 
+    empty_scores = {"p808_mos": 1.0}
+
     def __init__(
         self,
         sample_rate: int = AUDIOCODECS_METRIC_SAMPLE_RATE,
@@ -1453,6 +1556,7 @@ class DNSMOSStats(SingleMetricStats):
             )
         self.model = model
 
+    @_skip_empty_audio()
     @torch.no_grad()
     def append(
         self,
@@ -1517,6 +1621,8 @@ class DNSMOSStats(SingleMetricStats):
 class STOIStats(SingleMetricStats):
     """Short-time objective intelligibility (STOI)."""
 
+    empty_scores = {"score": 0.0}
+
     def __init__(
         self,
         sample_rate: int = AUDIOCODECS_METRIC_SAMPLE_RATE,
@@ -1525,6 +1631,7 @@ class STOIStats(SingleMetricStats):
         super().__init__()
         self.sample_rate = sample_rate
 
+    @_skip_empty_audio(paired=True, shared_reference_length=True)
     @torch.no_grad()
     def append(
         self,
@@ -1563,6 +1670,8 @@ class STOIStats(SingleMetricStats):
 class PESQStats(SingleMetricStats):
     """Wide-band perceptual evaluation of speech quality (PESQ)."""
 
+    empty_scores = {"score": PESQ_MINIMUM_SCORE}
+
     def __init__(
         self,
         sample_rate: int = AUDIOCODECS_METRIC_SAMPLE_RATE,
@@ -1571,6 +1680,7 @@ class PESQStats(SingleMetricStats):
         super().__init__()
         self.sample_rate = sample_rate
 
+    @_skip_empty_audio(paired=True, shared_reference_length=True)
     @torch.no_grad()
     def append(
         self,
@@ -1620,6 +1730,8 @@ class PESQStats(SingleMetricStats):
 class MelDistanceStats(SingleMetricStats):
     """L2 distance between log-Mel spectrograms."""
 
+    empty_scores = {"score": float("inf")}
+
     def __init__(
         self,
         sample_rate: int = AUDIOCODECS_METRIC_SAMPLE_RATE,
@@ -1639,6 +1751,7 @@ class MelDistanceStats(SingleMetricStats):
         )
         self.amplitude_to_db = torchaudio.transforms.AmplitudeToDB()
 
+    @_skip_empty_audio(paired=True, shared_reference_length=True)
     @torch.no_grad()
     def append(
         self,
@@ -1676,6 +1789,8 @@ class MelDistanceStats(SingleMetricStats):
 class STFTDistanceStats(SingleMetricStats):
     """L2 distance between log-magnitude STFT spectrograms."""
 
+    empty_scores = {"score": float("inf")}
+
     def __init__(
         self,
         sample_rate: int = AUDIOCODECS_METRIC_SAMPLE_RATE,
@@ -1689,6 +1804,7 @@ class STFTDistanceStats(SingleMetricStats):
         self.hop_length = hop_length
         self.amplitude_to_db = torchaudio.transforms.AmplitudeToDB()
 
+    @_skip_empty_audio(paired=True, shared_reference_length=True)
     @torch.no_grad()
     def append(
         self,
@@ -1759,6 +1875,8 @@ class ASRPerplexityStats(SingleMetricStats):
         Existing tokenizer for the causal language model.
     """
 
+    empty_scores = {"perplexity": float("inf")}
+
     def __init__(
         self,
         model_hub: str = ASR_PERPLEXITY_DEFAULT_MODEL_HUB,
@@ -1816,6 +1934,7 @@ class ASRPerplexityStats(SingleMetricStats):
         self.perplexities = []
         self.counts = []
 
+    @_skip_empty_audio()
     @torch.no_grad()
     def append(
         self,
@@ -1876,6 +1995,13 @@ class ASRPerplexityStats(SingleMetricStats):
         self.perplexities.extend(perplexities)
         self.counts.extend(counts.cpu().tolist())
 
+    def _append_empty(self, ids: list, text: list | None) -> None:
+        super()._append_empty(ids, text)
+        self.texts.extend([""] * len(ids))
+        self.perplexities.extend([float("inf")] * len(ids))
+        # Give each failed utterance one token of weight in corpus perplexity.
+        self.counts.extend([1] * len(ids))
+
     def _summarize(self) -> dict:
         if not self.scores:
             return {}
@@ -1908,6 +2034,8 @@ class NISQAStats(SingleMetricStats):
         Run options (e.g., device) used when instantiating the metric.
     """
 
+    empty_scores = dict.fromkeys(("mos", "noisiness", "discontinuity", "coloration", "loudness"), 1.0)
+
     def __init__(
         self,
         hop_length: float = 0.01,
@@ -1933,6 +2061,7 @@ class NISQAStats(SingleMetricStats):
         """
         super().clear()
 
+    @_skip_empty_audio()
     @torch.no_grad()
     def append(
         self,
@@ -2015,6 +2144,8 @@ class SpkSimECAPATDNNStats(SingleMetricStats):
         The run options (the device, etc)
     """
 
+    empty_scores = {"score": -1.0}
+
     def __init__(
         self,
         source: str,
@@ -2033,6 +2164,7 @@ class SpkSimECAPATDNNStats(SingleMetricStats):
         self.clear()
         self.model_sample_rate = model_sample_rate
 
+    @_skip_empty_audio(paired=True)
     @torch.no_grad()
     def append(
         self,
@@ -2120,6 +2252,8 @@ class SpkSimWavLMStats(SingleMetricStats):
         The run options (the device, etc)
     """
 
+    empty_scores = {"score": -1.0}
+
     def __init__(
         self,
         source: str = SPKSIM_WAVLM_DEFAULT_MODEL_HUB,
@@ -2141,6 +2275,7 @@ class SpkSimWavLMStats(SingleMetricStats):
         self.model_sample_rate = model_sample_rate
         self.clear()
 
+    @_skip_empty_audio(paired=True)
     @torch.no_grad()
     def append(
         self,
@@ -2263,6 +2398,7 @@ class SpeechBLEUStats(SpeechMetricStats):
             self.transcriber = transcriber(run_opts=run_opts)
         self.clear()
 
+    @_skip_empty_audio(paired=True)
     def append(
         self,
         ids: list,
@@ -2309,6 +2445,14 @@ class SpeechBLEUStats(SpeechMetricStats):
             language=language,
         )
         self.bleu.append(ids=ids, predict=text, targets=[text_ref])
+        self.summary = {}
+
+    def _append_empty(self, ids: list, text: list | None) -> None:
+        self.ids.extend(ids)
+        labels = text if text is not None else [""] * len(ids)
+        targets = [label.strip() or "<missing>" for label in labels]
+        self.bleu.append(ids=ids, predict=[""] * len(ids), targets=[targets])
+        self.summary = {}
 
     def summarize(self, field: str | None = None) -> Any:
         """Computes the summary if not already computed and returns

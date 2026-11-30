@@ -57,6 +57,13 @@ scores of the complete positive and topic-mismatched negative stories; set
 `phoneme_pca.png`, and stores the raw embeddings, labels, fitted PCA state,
 projections, and plot colors in `phoneme_pca.hdf5`.
 
+Whisper-backed metrics use `WhisperTranscriber`, which loads the tokenizer
+with the already loaded model configuration. It checks both `save_path` and
+the default Hugging Face cache before attempting a download, including older
+setups where model and tokenizer files were cached separately. Hugging Face
+offline mode still applies. An explicitly supplied transcriber or Whisper
+model is reused.
+
 ## Attribution
 
 The DNSMOS, STOI, PESQ, Mel distance, STFT distance, and ASR perplexity

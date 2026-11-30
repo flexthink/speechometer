@@ -1,0 +1,100 @@
+from types import SimpleNamespace
+
+import pytest
+
+from speechometer.metrics import speech_metrics as metrics
+
+
+@pytest.mark.parametrize("available_cache", ["/models", None, "download"])
+def test_whisper_tokenizer_reuses_config_and_checks_caches(
+    monkeypatch, available_cache
+):
+    config = object()
+    model = SimpleNamespace(
+        _tokenizer_cache_dir="/models", model=SimpleNamespace(config=config)
+    )
+    calls = []
+    tokenizer = object()
+
+    def load(source, **kwargs):
+        calls.append((source, kwargs))
+        assert kwargs["config"] is config
+        assert kwargs["bos_token"] == "<|startoftranscript|>"
+        if (
+            kwargs.get("local_files_only")
+            and kwargs["cache_dir"] != available_cache
+        ):
+            raise OSError("Not cached")
+        return tokenizer
+
+    monkeypatch.setattr(metrics.AutoTokenizer, "from_pretrained", load)
+    metrics.CachedWhisper.load_tokenizer(
+        model, "openai/whisper-small", bos_token="<|startoftranscript|>"
+    )
+    assert model.tokenizer is tokenizer
+    expected = {
+        "/models": ["/models"],
+        None: ["/models", None],
+        "download": ["/models", None, "/models"],
+    }[available_cache]
+    assert [kw["cache_dir"] for _, kw in calls] == expected
+    assert all(kw.get("local_files_only") for _, kw in calls[:2])
+    if available_cache == "download":
+        assert "local_files_only" not in calls[-1][1]
+
+
+def test_whisper_tokenizer_propagates_download_failure(monkeypatch):
+    model = SimpleNamespace(
+        _tokenizer_cache_dir="/models",
+        model=SimpleNamespace(config=object()),
+    )
+    calls = []
+
+    def load(source, **kwargs):
+        calls.append(kwargs)
+        raise OSError("Offline and not cached")
+
+    monkeypatch.setattr(metrics.AutoTokenizer, "from_pretrained", load)
+    with pytest.raises(OSError, match="Offline and not cached"):
+        metrics.CachedWhisper.load_tokenizer(model, "openai/whisper-small")
+    assert len(calls) == 3
+    assert "local_files_only" not in calls[-1]
+
+
+def test_transcriber_uses_cached_whisper_and_preserves_injected_model(
+    monkeypatch,
+):
+    import torch
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(1))
+            self.tokenizer = SimpleNamespace(
+                set_prefix_tokens=lambda *args: None
+            )
+
+    model = Model()
+    calls = []
+
+    def load(*args, **kwargs):
+        calls.append((args, kwargs))
+        return model
+
+    monkeypatch.setattr(metrics, "CachedWhisper", load)
+    monkeypatch.setattr(
+        metrics, "S2SWhisperGreedySearcher", lambda *a, **kw: None
+    )
+    transcriber = metrics.WhisperTranscriber(
+        source="openai/whisper-small", save_path="/models", sample_rate=16000
+    )
+    assert transcriber.model is model
+    assert calls == [
+        (
+            ("openai/whisper-small", "/models", 16000),
+            {"freeze": True, "freeze_encoder": True},
+        )
+    ]
+    calls.clear()
+    assert metrics.WhisperTranscriber(model=model).model is model
+    assert calls == []

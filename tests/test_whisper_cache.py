@@ -14,7 +14,7 @@ def test_whisper_tokenizer_reuses_config_and_checks_caches(
         _tokenizer_cache_dir="/models", model=SimpleNamespace(config=config)
     )
     calls = []
-    tokenizer = object()
+    tokenizer = SimpleNamespace(encode=lambda *args, **kwargs: [1])
 
     def load(source, **kwargs):
         calls.append((source, kwargs))
@@ -98,3 +98,27 @@ def test_transcriber_uses_cached_whisper_and_preserves_injected_model(
     calls.clear()
     assert metrics.WhisperTranscriber(model=model).model is model
     assert calls == []
+
+
+@pytest.mark.parametrize("has_complete_cache", [True, False])
+def test_whisper_rejects_incomplete_cached_tokenizer(monkeypatch, has_complete_cache):
+    model = SimpleNamespace(
+        _tokenizer_cache_dir="/models", model=SimpleNamespace(config=object())
+    )
+    incomplete = SimpleNamespace(encode=lambda *args, **kwargs: [])
+    complete = SimpleNamespace(encode=lambda *args, **kwargs: [1])
+    calls = []
+
+    def load(source, *, cache_dir, local_files_only=False, **kwargs):
+        calls.append((cache_dir, local_files_only))
+        return complete if cache_dir is None and has_complete_cache else incomplete
+
+    monkeypatch.setattr(metrics.AutoTokenizer, "from_pretrained", load)
+    if has_complete_cache:
+        metrics.CachedWhisper.load_tokenizer(model, "openai/whisper-small")
+        assert model.tokenizer is complete
+        assert calls == [("/models", True), (None, True)]
+    else:
+        with pytest.raises(OSError, match="incomplete vocabulary"):
+            metrics.CachedWhisper.load_tokenizer(model, "openai/whisper-small")
+        assert calls == [("/models", True), (None, True), ("/models", False)]

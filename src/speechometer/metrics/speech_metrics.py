@@ -920,15 +920,32 @@ class CachedWhisper(Whisper):
         cache_dirs = list(dict.fromkeys((self._tokenizer_cache_dir, None)))
         for cache_dir in cache_dirs:
             try:
-                self.tokenizer = AutoTokenizer.from_pretrained(
+                tokenizer = AutoTokenizer.from_pretrained(
                     source, cache_dir=cache_dir, local_files_only=True, **kwargs
                 )
-                return
             except OSError:
-                pass
+                continue
+            if CachedWhisper._tokenizer_has_vocabulary(tokenizer):
+                self.tokenizer = tokenizer
+                return
+
         # Only fetch after checking both caches. HF_HUB_OFFLINE still applies.
-        self.tokenizer = AutoTokenizer.from_pretrained(
+        tokenizer = AutoTokenizer.from_pretrained(
             source, cache_dir=self._tokenizer_cache_dir, **kwargs
+        )
+        if not CachedWhisper._tokenizer_has_vocabulary(tokenizer):
+            raise OSError(
+                f"Whisper tokenizer for {source!r} has an incomplete vocabulary"
+            )
+        self.tokenizer = tokenizer
+
+    @staticmethod
+    def _tokenizer_has_vocabulary(tokenizer) -> bool:
+        # Transformers can return an empty BPE tokenizer from a model-only
+        # snapshot. SpeechBrain requires both leading punctuation encodings.
+        return all(
+            tokenizer.encode(probe, add_special_tokens=False)
+            for probe in ("hello", " -", " '")
         )
 
 

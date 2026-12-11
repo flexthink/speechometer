@@ -8,6 +8,7 @@ dependencies = [
     "matplotlib",
     "numpy",
     "onnxruntime",
+    "sacrebleu",
     "speechbrain @ git+https://github.com/speechbrain/speechbrain.git@develop",
     "torch",
     "torchaudio",

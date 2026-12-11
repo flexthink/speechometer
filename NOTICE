@@ -16,3 +16,10 @@ Adapted components:
 - Mel distance
 - STFT distance
 - ASR perplexity
+
+This product includes the BLEUStats implementation from SpeechBrain:
+https://github.com/speechbrain/speechbrain
+Source revision: 0dbaf7958b7c964ad54dc0ae355bdbfb6c161f0e
+Authors: Mirco Ravanelli (2021), Titouan Parcollet (2025).
+Licensed under the Apache License, Version 2.0. A copy of the license is
+provided in LICENSES/Apache-2.0.txt.

@@ -46,10 +46,11 @@ from transformers import (
 from speechometer.stats import descriptive_statistics
 from speechometer.utils import undo_padding
 
+from .bleu import BLEUStats
+
 logger = get_logger(__name__)
 
 nisqa = LazyModule("nisqa", "torchmetrics.functional.audio.nisqa", None)
-bleu = LazyModule("bleu", "speechbrain.integrations.nlp.bleu", None)
 librosa = LazyModule("librosa", "librosa", None)
 onnxruntime = LazyModule("onnxruntime", "onnxruntime", None)
 pesq = LazyModule("pesq", "torchmetrics.functional.audio.pesq", None)
@@ -2403,7 +2404,7 @@ class SpeechBLEUStats(SpeechMetricStats):
         save_path: str | PathLike | None = None,
         run_opts: dict | None = None,
     ):
-        self.bleu = bleu.BLEUStats()
+        self.bleu = BLEUStats()
         self.ids = []
         if transcriber is None:
             self.transcriber = WhisperTranscriber(

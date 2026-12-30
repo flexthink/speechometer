@@ -6,8 +6,15 @@ from speechometer.metrics import speech_metrics as metrics
 
 
 @pytest.mark.parametrize("available_cache", ["/models", None, "download"])
+@pytest.mark.parametrize(
+    "missing_error",
+    [
+        OSError("Not cached"),
+        TypeError("expected str, bytes or os.PathLike object, not NoneType"),
+    ],
+)
 def test_whisper_tokenizer_reuses_config_and_checks_caches(
-    monkeypatch, available_cache
+    monkeypatch, available_cache, missing_error
 ):
     config = object()
     model = SimpleNamespace(
@@ -24,7 +31,7 @@ def test_whisper_tokenizer_reuses_config_and_checks_caches(
             kwargs.get("local_files_only")
             and kwargs["cache_dir"] != available_cache
         ):
-            raise OSError("Not cached")
+            raise missing_error
         return tokenizer
 
     monkeypatch.setattr(metrics.AutoTokenizer, "from_pretrained", load)
@@ -41,6 +48,22 @@ def test_whisper_tokenizer_reuses_config_and_checks_caches(
     assert all(kw.get("local_files_only") for _, kw in calls[:2])
     if available_cache == "download":
         assert "local_files_only" not in calls[-1][1]
+
+
+def test_whisper_propagates_unrelated_type_error(monkeypatch):
+    model = SimpleNamespace(
+        _tokenizer_cache_dir="/models", model=SimpleNamespace(config=object())
+    )
+    calls = []
+
+    def load(source, *, cache_dir, local_files_only=False, **kwargs):
+        calls.append((cache_dir, local_files_only))
+        raise TypeError("Invalid tokenizer option")
+
+    monkeypatch.setattr(metrics.AutoTokenizer, "from_pretrained", load)
+    with pytest.raises(TypeError, match="Invalid tokenizer option"):
+        metrics.CachedWhisper.load_tokenizer(model, "openai/whisper-small")
+    assert calls == [("/models", True)]
 
 
 def test_whisper_tokenizer_propagates_download_failure(monkeypatch):

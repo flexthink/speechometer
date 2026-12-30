@@ -926,6 +926,14 @@ class CachedWhisper(Whisper):
                 )
             except OSError:
                 continue
+            except TypeError as exc:
+                # Transformers 4.52+ can call open(None) for a missing
+                # Whisper vocab.json in a model-only snapshot.
+                if str(exc) != (
+                    "expected str, bytes or os.PathLike object, not NoneType"
+                ):
+                    raise
+                continue
             if CachedWhisper._tokenizer_has_vocabulary(tokenizer):
                 self.tokenizer = tokenizer
                 return
